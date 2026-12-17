@@ -7,18 +7,30 @@ import { ConfirmationModal } from '../ui/ConfirmationModal';
 import { BookOpen, Moon, Calendar, Trophy, CheckCircle2, ChevronLeft, ChevronRight, X, Edit2, Medal } from 'lucide-react';
 import { getQuranProgressStats, TOTAL_QURAN_PAGES, TOTAL_JUZ } from '../../utils/quranUtils';
 import { clsx } from 'clsx';
+import confetti from 'canvas-confetti';
 import { ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
 
 // Ramadan 30-day constant
 const RAMADAN_DAYS = Array.from({ length: 30 }, (_, i) => i + 1);
 
+// zIndex keeps the confetti above the success popup
+const celebrate = (big = false) => {
+    const shot = { zIndex: 200, disableForReducedMotion: true, colors: ['#9333EA', '#4F46E5', '#10B981', '#FBBF24'] };
+    confetti({ ...shot, particleCount: big ? 160 : 90, spread: big ? 110 : 75, origin: { y: 0.65 } });
+    if (big) {
+        confetti({ ...shot, particleCount: 80, angle: 60, spread: 60, origin: { x: 0, y: 0.7 } });
+        confetti({ ...shot, particleCount: 80, angle: 120, spread: 60, origin: { x: 1, y: 0.7 } });
+    }
+};
+
 const StudentRamadan = () => {
-    const { currentUser, students, quranProgress, updateQuranProgress, ramadanLogs, addRamadanLog, updateRamadanLog, deleteRamadanLog } = useData();
+    const { currentUser, students, quranProgress, quranProgressReady, updateQuranProgress, ramadanLogs, addRamadanLog, updateRamadanLog, deleteRamadanLog, requireFeature } = useData();
     const { showAlert } = useUI();
 
     // --- State: Quran Tracker ---
     const [pageInput, setPageInput] = useState('');
     const [currentQuranData, setCurrentQuranData] = useState(null);
+    const [isSavingQuran, setIsSavingQuran] = useState(false);
 
     // --- State: Fasting Tracker ---
     const [selectedDay, setSelectedDay] = useState(null);
@@ -29,6 +41,10 @@ const StudentRamadan = () => {
     const [isKhatmModalOpen, setIsKhatmModalOpen] = useState(false);
     const [isEditKhatmOpen, setIsEditKhatmOpen] = useState(false);
     const [editKhatmCount, setEditKhatmCount] = useState('');
+
+    // Load only the data the open tab shows
+    const neededFeature = activeTab === 'quran' ? 'quranProgress' : 'ramadan';
+    useEffect(() => requireFeature(neededFeature), [requireFeature, neededFeature]);
 
     // Load Data
     useEffect(() => {
@@ -116,25 +132,24 @@ const StudentRamadan = () => {
         const dateStr = new Date().toISOString().split('T')[0]; // Current date as record date
         const existingLog = ramadanLogs.find(log => log.studentId === currentUser.id && parseInt(log.dayNumber) === parseInt(day));
 
-        if (status === 'Clear') {
-            if (existingLog) {
-                await deleteRamadanLog(existingLog.id);
+        try {
+            if (status === 'Clear') {
+                if (existingLog) await deleteRamadanLog(existingLog.id);
+            } else if (existingLog) {
+                await updateRamadanLog(existingLog.id, { status, date: dateStr });
+            } else {
+                await addRamadanLog({
+                    studentId: currentUser.id,
+                    dayNumber: day,
+                    date: dateStr,
+                    status
+                });
             }
             setSelectedDay(null);
-            return;
+        } catch (error) {
+            console.error('Failed to save fasting status:', error);
+            showAlert('Not Saved', 'Your fasting status could not be saved. Please try again.', 'error');
         }
-
-        if (existingLog) {
-            await updateRamadanLog(existingLog.id, { status, date: dateStr });
-        } else {
-            await addRamadanLog({
-                studentId: currentUser.id,
-                dayNumber: day,
-                date: dateStr,
-                status
-            });
-        }
-        setSelectedDay(null);
     };
 
     // Get Log for a specific day
@@ -142,13 +157,35 @@ const StudentRamadan = () => {
         return ramadanLogs.find(log => log.studentId === currentUser?.id && parseInt(log.dayNumber) === parseInt(day));
     };
 
+    // Saves Quran progress and reports failures. Returns true when saved.
+    const saveQuranProgress = async (data) => {
+        // Never save before the current progress has loaded: it would overwrite the Khatm count
+        if (!quranProgressReady || isSavingQuran) return false;
+        setIsSavingQuran(true);
+        try {
+            await updateQuranProgress(currentUser.id, data);
+            return true;
+        } catch (error) {
+            console.error('Failed to save Quran progress:', error);
+            showAlert('Not Saved', 'Your progress could not be saved. Please check your connection and try again.', 'error');
+            return false;
+        } finally {
+            setIsSavingQuran(false);
+        }
+    };
+
     // Handle Quran Page Update
     const handlePageSubmit = async () => {
         if (!currentUser || !pageInput) return;
         let newPage = parseInt(pageInput, 10);
 
-        if (newPage < 1 || newPage > TOTAL_QURAN_PAGES) {
+        if (isNaN(newPage) || newPage < 1 || newPage > TOTAL_QURAN_PAGES) {
             showAlert('Invalid Page', `Please enter a valid page number (1-${TOTAL_QURAN_PAGES})`, 'warning');
+            return;
+        }
+
+        if (newPage === currentQuranData?.lastPage) {
+            showAlert('Already Saved', `Page ${newPage} is already your saved page.`, 'info');
             return;
         }
 
@@ -169,15 +206,19 @@ const StudentRamadan = () => {
 
         const stats = getQuranProgressStats(newPage);
 
-        await updateQuranProgress(currentUser.id, {
+        const saved = await saveQuranProgress({
             lastPage: newPage,
             juz: stats.currentJuz,
             completedKhatms: khatms
         });
+        if (!saved) return;
 
+        celebrate(isKhatmTriggered);
         if (isKhatmTriggered) {
             showAlert('Mashallah! 🎉', 'You have completed a Khatm! Your total count has been increased.', 'success');
-            setPageInput('1'); // Reset the input field for them
+            setPageInput(String(newPage));
+        } else {
+            showAlert('Mashallah! 🎉', `Page ${newPage} saved. You are in Juz ${stats.currentJuz}. Keep going!`, 'success');
         }
     };
 
@@ -187,12 +228,15 @@ const StudentRamadan = () => {
 
     const confirmManualKhatm = async () => {
         if (!currentUser) return;
-        await updateQuranProgress(currentUser.id, {
+        const saved = await saveQuranProgress({
             lastPage: 1,
             juz: 1,
             completedKhatms: (currentQuranData?.completedKhatms || 0) + 1
         });
+        if (!saved) return;
         setPageInput(1);
+        celebrate(true);
+        showAlert('Mashallah! 🎉', 'You have completed a Khatm! Your total count has been increased.', 'success');
     };
 
     const handleEditKhatmSubmit = async () => {
@@ -203,10 +247,8 @@ const StudentRamadan = () => {
             return;
         }
 
-        await updateQuranProgress(currentUser.id, {
-            completedKhatms: newCount
-        });
-        setIsEditKhatmOpen(false);
+        const saved = await saveQuranProgress({ completedKhatms: newCount });
+        if (saved) setIsEditKhatmOpen(false);
     };
 
     if (!currentUser || !currentQuranData) return null;
@@ -596,9 +638,10 @@ const StudentRamadan = () => {
                                     </div>
                                     <button
                                         onClick={handlePageSubmit}
-                                        className="px-6 py-3 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl shadow-sm transition-colors"
+                                        disabled={!quranProgressReady || isSavingQuran}
+                                        className="px-6 py-3 bg-purple-600 hover:bg-purple-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold rounded-xl shadow-sm transition-colors"
                                     >
-                                        Save Page
+                                        {isSavingQuran ? 'Saving...' : (quranProgressReady ? 'Save Page' : 'Loading...')}
                                     </button>
                                 </div>
 

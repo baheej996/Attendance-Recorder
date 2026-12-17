@@ -4,6 +4,7 @@ import { parseCSV } from '../utils/csvHelpers';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { flattenAttendanceLog, fetchAttendanceForStudents } from '../utils/attendanceLogs';
 import { persistInlineImages } from '../utils/storageUpload';
+import { mergeQuranProgress, mergeRamadanLogs, isSameFastingDay } from '../utils/ramadanUtils';
 import { db, storage } from '../firebase';
 import {
     collection,
@@ -84,8 +85,15 @@ export const DataProvider = ({ children }) => {
     const [prayerRecords, setPrayerRecords] = useState([]);
     const [specialPrayers, setSpecialPrayers] = useState([]);
 
-    const [ramadanLogs, setRamadanLogs] = useState([]);
-    const [quranProgress, setQuranProgress] = useState([]);
+    const [rawRamadanLogs, setRamadanLogs] = useState([]);
+    const [rawQuranProgress, setQuranProgress] = useState([]);
+    const [classQuranProgress, setClassQuranProgress] = useState([]); // students only: classmates' progress for the ranking
+    const [quranProgressLoadedFor, setQuranProgressLoadedFor] = useState(null); // user id of the last snapshot
+    const ramadanLogs = React.useMemo(() => mergeRamadanLogs(rawRamadanLogs), [rawRamadanLogs]);
+    const quranProgress = React.useMemo(
+        () => mergeQuranProgress([...rawQuranProgress, ...classQuranProgress]),
+        [rawQuranProgress, classQuranProgress]
+    );
     const [quranRecitations, setQuranRecitations] = useState([]);
     const [sunnahRecitations, setSunnahRecitations] = useState([]);
     const [sunnahSettings, setSunnahSettings] = useState([]);
@@ -502,6 +510,7 @@ export const DataProvider = ({ children }) => {
             setResults([]);
             setPrayerRecords([]);
             setQuranRecitations([]);
+            setClassQuranProgress([]);
             setSunnahRecitations([]);
             setChatClassMessages([]);
             setChatDirectMessages([]);
@@ -789,14 +798,23 @@ export const DataProvider = ({ children }) => {
         ),
         setQuranRecitations
     );
+    // 'quranProgress' loads only this small collection (1 doc per student); 'quran' also loads
+    // the daily recitation records above.
     useLiveQuery(
-        has('quran') ? roleKey('quranProgress', { student: true, mentor: true }) : null,
+        has('quran') || has('quranProgress') ? roleKey('quranProgress', { student: true, mentor: true }) : null,
         byRole(
             () => query(col('quranProgress'), where('studentId', '==', uid)),
             () => query(col('quranProgress'), where('classId', 'in', assignedClassIds)),
             () => col('quranProgress')
         ),
-        setQuranProgress
+        (data) => { setQuranProgress(data); setQuranProgressLoadedFor(uid); }
+    );
+    // Class ranking on the student's Ramadan > Quran tab: 1 doc per classmate, only while it is open.
+    // The student's own query above stays, as it also finds their older docs saved without this classId.
+    useLiveQuery(
+        isStudent && cid && has('quranProgress') ? `quranProgress|class|${cid}` : null,
+        () => query(col('quranProgress'), where('classId', '==', cid)),
+        setClassQuranProgress
     );
     useLiveQuery(
         has('sunnah') ? roleKey('sunnahRecitations', { student: true, mentor: true, staff: true }) : null,
@@ -1795,8 +1813,8 @@ export const DataProvider = ({ children }) => {
             { items: logEntries, name: 'logEntries' },
             { items: prayerRecords, name: 'prayerRecords' },
             { items: specialPrayers, name: 'specialPrayers' },
-            { items: ramadanLogs, name: 'ramadanLogs' },
-            { items: quranProgress, name: 'quranProgress' },
+            { items: rawRamadanLogs, name: 'ramadanLogs' },
+            { items: rawQuranProgress, name: 'quranProgress' },
             { items: liveClasses, name: 'liveClasses' },
             { items: syllabi, name: 'syllabi' },
             { items: questionSuggestions, name: 'questionSuggestions' },
@@ -2679,22 +2697,39 @@ export const DataProvider = ({ children }) => {
             // classId is required so the mentor's classId-based subscription can find these logs
             const student = students.find(s => s.id === log.studentId) || allStudents.find(s => s.id === log.studentId);
             const classId = log.classId || student?.classId || null;
-            return await addDoc(collection(db, 'ramadanLogs'), { ...log, classId, timestamp: new Date().toISOString() });
+            // Fixed id per student + day, so saving the same day twice can never create a duplicate
+            const ref = doc(db, 'ramadanLogs', `${log.studentId}_day${parseInt(log.dayNumber)}`);
+            await setDoc(ref, { ...log, classId, timestamp: new Date().toISOString() });
+            return ref;
         },
         updateRamadanLog: async (id, u) => await updateDoc(doc(db, 'ramadanLogs', id), u),
-        deleteRamadanLog: async (id) => await deleteDoc(doc(db, 'ramadanLogs', id)),
+        deleteRamadanLog: async (id) => {
+            // Also clear older duplicates of the same day, otherwise one of them would reappear
+            const target = rawRamadanLogs.find(l => l.id === id);
+            const ids = target ? rawRamadanLogs.filter(l => isSameFastingDay(l, target)).map(l => l.id) : [id];
+            const batch = writeBatch(db);
+            ids.forEach(logId => batch.delete(doc(db, 'ramadanLogs', logId)));
+            await batch.commit();
+        },
 
         quranProgress,
+        quranProgressReady: !!uid && quranProgressLoadedFor === uid,
         updateQuranProgress: async (studentId, data) => {
             const existing = quranProgress.find(q => q.studentId === studentId);
             // classId is required so the mentor's classId-based subscription can find this progress
             const student = students.find(s => s.id === studentId) || allStudents.find(s => s.id === studentId);
-            const classId = data.classId || existing?.classId || student?.classId || null;
-            if (existing) {
-                await updateDoc(doc(db, 'quranProgress', existing.id), { ...data, classId, lastUpdated: new Date().toISOString() });
-            } else {
-                await addDoc(collection(db, 'quranProgress'), { studentId, ...data, classId, lastUpdated: new Date().toISOString() });
-            }
+            const classId = data.classId || student?.classId || existing?.classId || null;
+            // One document per student (id = student id): a save is always exactly 1 write.
+            // Existing values are carried over for students who only have an older document.
+            await setDoc(doc(db, 'quranProgress', studentId), {
+                lastPage: existing?.lastPage || 0,
+                juz: existing?.juz || 1,
+                completedKhatms: existing?.completedKhatms || 0,
+                ...data,
+                studentId,
+                classId,
+                lastUpdated: new Date().toISOString()
+            }, { merge: true });
         },
 
         quranRecitations,

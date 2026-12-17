@@ -11,7 +11,7 @@ import { Button } from '../ui/Button';
 const RAMADAN_DAYS = Array.from({ length: 30 }, (_, i) => i + 1);
 
 const MentorRamadan = () => {
-    const { currentUser, classes, students, ramadanLogs, quranProgress } = useData();
+    const { currentUser, classes, students, ramadanLogs, quranProgress, requireFeature } = useData();
 
     // State
     const [selectedClassId, setSelectedClassId] = useState('');
@@ -19,6 +19,12 @@ const MentorRamadan = () => {
     const [searchTerm, setSearchTerm] = useState('');
     const [activeTab, setActiveTab] = useState('fasting'); // 'fasting' | 'quran' | 'ranking'
     const [rankingType, setRankingType] = useState('fasting'); // 'fasting' | 'quran'
+
+    // Load only the data the open tab shows
+    const neededFeature = activeTab === 'quran' || (activeTab === 'ranking' && rankingType === 'quran')
+        ? 'quranProgress'
+        : 'ramadan';
+    React.useEffect(() => requireFeature(neededFeature), [requireFeature, neededFeature]);
 
     // Data Filtering
     const myClasses = useMemo(() => {
